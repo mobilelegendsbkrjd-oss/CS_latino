@@ -177,9 +177,13 @@ class VerPeliculasOnline : MainAPI() {
                 type.isBlank()
             ) continue
 
+            // Saltar trailer
+            if (nume == "trailer") continue
+
             val lang = detectLanguage(opt.text())
             val urls = mutableListOf<String>()
 
+            // Petición AJAX con headers correctos
             try {
                 val json = app.post(
                     "$mainUrl/wp-admin/admin-ajax.php",
@@ -189,7 +193,11 @@ class VerPeliculasOnline : MainAPI() {
                         "nume" to nume,
                         "type" to type
                     ),
-                    referer = data
+                    referer = data,
+                    headers = mapOf(
+                        "X-Requested-With" to "XMLHttpRequest",
+                        "Origin" to mainUrl
+                    )
                 ).parsedSafe<PlayerResponse>()
 
                 json?.embedUrl?.let {
@@ -199,6 +207,7 @@ class VerPeliculasOnline : MainAPI() {
             } catch (_: Exception) {
             }
 
+            // Fallback: API v1
             if (urls.isEmpty()) {
                 try {
                     val json2 = app.get(
@@ -274,6 +283,7 @@ class VerPeliculasOnline : MainAPI() {
             }
         }
 
+        // Fallback: iframes directos
         if (!found) {
 
             val frames = doc.select("iframe[src]")
@@ -369,6 +379,7 @@ class VerPeliculasOnline : MainAPI() {
 
         return found
     }
+
     private fun buildMirrors(raw: String): List<String> {
 
         val link = raw

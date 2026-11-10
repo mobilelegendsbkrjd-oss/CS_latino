@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONObject
+import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -21,20 +22,18 @@ object Embed69Extractor {
     private const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
-    private const val BASE_PLAYER =
-        "https://player.pelisserieshoy.com"
-
     suspend fun load(
         url: String,
         referer: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-
         try {
             Log.d("Embed69Extractor", "Cargando: $url")
 
             val fixedUrl = fixHosts(url)
+            // Ahora el base se saca de la URL real (puede ser player.pelisserieshoy.com o embed69.org)
+            val basePlayer = deriveBasePlayer(fixedUrl)
 
             val html = app.get(
                 fixedUrl,
@@ -58,7 +57,7 @@ object Embed69Extractor {
                 try {
                     // Click fake
                     app.post(
-                        "$BASE_PLAYER/s.php",
+                        "$basePlayer/s.php",
                         data = mapOf(
                             "a" to "click",
                             "tok" to token
@@ -72,7 +71,7 @@ object Embed69Extractor {
 
                     // Scan servers
                     val scanResponse = app.post(
-                        "$BASE_PLAYER/s.php",
+                        "$basePlayer/s.php",
                         data = mapOf(
                             "a" to "1",
                             "tok" to token
@@ -109,13 +108,14 @@ object Embed69Extractor {
                                     srvLower.contains("xupalace") ||
                                     srvLower.contains("uploadfox") ||
                                     srvLower == "download" ||
-                                    srvLower == "up2box") {
+                                    srvLower == "up2box"
+                                ) {
                                     continue
                                 }
 
                                 // Resolve server
                                 val postResponse = app.post(
-                                    "$BASE_PLAYER/s.php",
+                                    "$basePlayer/s.php",
                                     data = mapOf(
                                         "a" to "2",
                                         "v" to id,
@@ -134,7 +134,8 @@ object Embed69Extractor {
 
                                 if (realUrl.isBlank()) continue
 
-                                val playerUrl = "$BASE_PLAYER/p.php?url=${URLEncoder.encode(realUrl, "UTF-8")}&sig=$sig"
+                                val playerUrl =
+                                    "$basePlayer/p.php?url=${URLEncoder.encode(realUrl, "UTF-8")}&sig=$sig"
 
                                 val playerHtml = app.get(
                                     playerUrl,
@@ -151,12 +152,11 @@ object Embed69Extractor {
                                     .findAll(playerHtml)
                                     .forEach { match ->
                                         found = true
-                                        val link = match.value
                                         callback.invoke(
                                             newExtractorLink(
                                                 source = "SoloLatino",
                                                 name = serverName,
-                                                url = link,
+                                                url = match.value,
                                                 type = ExtractorLinkType.M3U8
                                             ) {
                                                 this.referer = playerUrl
@@ -169,12 +169,11 @@ object Embed69Extractor {
                                     .findAll(playerHtml)
                                     .forEach { match ->
                                         found = true
-                                        val link = match.value
                                         callback.invoke(
                                             newExtractorLink(
                                                 source = "SoloLatino",
                                                 name = serverName,
-                                                url = link,
+                                                url = match.value,
                                                 type = ExtractorLinkType.VIDEO
                                             ) {
                                                 this.referer = playerUrl
@@ -225,9 +224,7 @@ object Embed69Extractor {
                         val obj = arr.getJSONObject(i)
                         val lang = obj.optString("video_language", "LAT").ifBlank { "LAT" }
 
-                        // ============================================
                         // FILTRO: SOLO PROCESAR SI ES LAT
-                        // ============================================
                         if (lang != "LAT") {
                             Log.d("Embed69Extractor", "❌ Idioma $lang no permitido (solo LAT). Saltando...")
                             continue
@@ -254,27 +251,23 @@ object Embed69Extractor {
                                 val nameWithLang = "$lang[$servername]"
 
                                 when {
-                                    // MINOCHINOS - Usar el extractor V2 con idioma
                                     fixedLink.contains("minochinos") -> {
                                         Log.d("Embed69Extractor", "Usando MinochinosExtractorV2 para: $fixedLink (Idioma: $lang)")
-                                        MinochinosExtractorV2().withLanguage(lang).getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
+                                        MinochinosExtractorV2().withLanguage(lang)
+                                            .getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
                                     }
-                                    // DOOD
                                     fixedLink.contains("dood") || fixedLink.contains("do7go") || fixedLink.contains("dood.la") -> {
                                         Log.d("Embed69Extractor", "Usando DoodExtractor para: $fixedLink")
                                         DoodExtractor().getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
                                     }
-                                    // F75S
                                     fixedLink.contains("f75s") -> {
                                         Log.d("Embed69Extractor", "Usando F75s para: $fixedLink")
                                         F75s().getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
                                     }
-                                    // PLAYHYDRAX
                                     fixedLink.contains("playhydrax") || fixedLink.contains("abyssplayer") -> {
                                         Log.d("Embed69Extractor", "Usando PlayHydrax para: $fixedLink")
                                         PlayHydrax().getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
                                     }
-                                    // Enlace directo M3U8/MP4
                                     fixedLink.contains(".m3u8") || fixedLink.contains(".mp4") -> {
                                         Log.d("Embed69Extractor", "Enlace directo: $fixedLink")
                                         callback.invoke(
@@ -288,21 +281,21 @@ object Embed69Extractor {
                                             }
                                         )
                                     }
-                                    // CUALQUIER OTRO - Usar loadExtractor con idioma
                                     else -> {
                                         Log.d("Embed69Extractor", "Cargando con loadExtractor: $fixedLink")
                                         loadExtractor(fixedLink, fixedUrl, subtitleCallback) { extractedLink ->
-                                            val newLink = ExtractorLink(
-                                                source = "SoloLatino",
-                                                name = nameWithLang,
-                                                url = extractedLink.url,
-                                                type = extractedLink.type,
-                                                quality = extractedLink.quality,
-                                                referer = extractedLink.referer,
-                                                headers = extractedLink.headers,
-                                                extractorData = extractedLink.extractorData
+                                            callback.invoke(
+                                                ExtractorLink(
+                                                    source = "SoloLatino",
+                                                    name = nameWithLang,
+                                                    url = extractedLink.url,
+                                                    type = extractedLink.type,
+                                                    quality = extractedLink.quality,
+                                                    referer = extractedLink.referer,
+                                                    headers = extractedLink.headers,
+                                                    extractorData = extractedLink.extractorData
+                                                )
                                             )
-                                            callback.invoke(newLink)
                                         }
                                     }
                                 }
@@ -315,7 +308,7 @@ object Embed69Extractor {
             }
 
             // =========================
-            // 3. FALLBACK SL_DIRECT (Conservado)
+            // 3. FALLBACK SL_DIRECT
             // =========================
             Regex("""sl_direct([^"'&<>\s]+)""")
                 .findAll(html)
@@ -325,7 +318,6 @@ object Embed69Extractor {
                     try {
                         val decoded = String(Base64.decode(enc, Base64.DEFAULT))
                         val parts = decoded.split("||")
-
                         if (parts.size < 2) return@forEach
 
                         val id = parts[0]
@@ -334,10 +326,7 @@ object Embed69Extractor {
 
                         val post = app.post(
                             "$origin/s.php",
-                            data = mapOf(
-                                "a" to "2",
-                                "v" to id
-                            ),
+                            data = mapOf("a" to "2", "v" to id),
                             headers = mapOf(
                                 "Referer" to originalWeb,
                                 "Origin" to origin,
@@ -349,10 +338,10 @@ object Embed69Extractor {
                         val json = JSONObject(post)
                         val realUrl = json.optString("u")
                         val sig = json.optString("sig")
-
                         if (realUrl.isBlank()) return@forEach
 
-                        val playerUrl = "$BASE_PLAYER/p.php?url=${URLEncoder.encode(realUrl, "UTF-8")}&sig=$sig"
+                        val playerUrl =
+                            "$basePlayer/p.php?url=${URLEncoder.encode(realUrl, "UTF-8")}&sig=$sig"
 
                         val playerHtml = app.get(
                             playerUrl,
@@ -366,11 +355,8 @@ object Embed69Extractor {
                             .findAll(playerHtml)
                             .forEach { match ->
                                 val link = match.value
-                                val type = if (link.contains(".m3u8")) {
-                                    ExtractorLinkType.M3U8
-                                } else {
-                                    ExtractorLinkType.VIDEO
-                                }
+                                val type = if (link.contains(".m3u8")) ExtractorLinkType.M3U8
+                                else ExtractorLinkType.VIDEO
 
                                 callback.invoke(
                                     newExtractorLink(
@@ -383,7 +369,6 @@ object Embed69Extractor {
                                     }
                                 )
                             }
-
                     } catch (_: Exception) {}
                 }
 
@@ -397,9 +382,6 @@ object Embed69Extractor {
                 ?.let { jsonStr ->
                     AppUtils.tryParseJson<List<Map<String, Any>>>(jsonStr)
                         ?.forEach { lang ->
-                            // ============================================
-                            // FILTRO: SOLO PROCESAR SI ES LAT
-                            // ============================================
                             val langValue = lang["video_language"] as? String ?: "LAT"
                             if (langValue != "LAT") {
                                 Log.d("Embed69Extractor", "❌ Idioma $langValue no permitido (solo LAT). Saltando...")
@@ -415,10 +397,14 @@ object Embed69Extractor {
                                     try {
                                         when {
                                             fixedLink.contains("minochinos") -> {
-                                                MinochinosExtractorV2().getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
+                                                MinochinosExtractorV2().getUrl(
+                                                    fixedLink, fixedUrl, subtitleCallback, callback
+                                                )
                                             }
                                             fixedLink.contains("dood") || fixedLink.contains("do7go") -> {
-                                                DoodExtractor().getUrl(fixedLink, fixedUrl, subtitleCallback, callback)
+                                                DoodExtractor().getUrl(
+                                                    fixedLink, fixedUrl, subtitleCallback, callback
+                                                )
                                             }
                                             else -> {
                                                 loadExtractor(fixedLink, fixedUrl, subtitleCallback, callback)
@@ -430,7 +416,7 @@ object Embed69Extractor {
                 }
 
             // =========================
-            // 5. FALLBACK IFRAMES (Conservado)
+            // 5. FALLBACK IFRAMES
             // =========================
             app.get(
                 fixedUrl,
@@ -464,8 +450,19 @@ object Embed69Extractor {
     }
 
     // =========================
-    // JWT VIEJO (Conservado)
+    // Helpers
     // =========================
+
+    private fun deriveBasePlayer(embedUrl: String): String {
+        return try {
+            val uri = URI(embedUrl)
+            val host = uri.host ?: "player.pelisserieshoy.com"
+            "${uri.scheme ?: "https"}://$host"
+        } catch (_: Exception) {
+            "https://player.pelisserieshoy.com"
+        }
+    }
+
     private fun decodeOldJwt(enc: String): String? {
         return try {
             val parts = enc.split(".")
@@ -473,9 +470,7 @@ object Embed69Extractor {
 
             var payload = parts[1]
             val pad = payload.length % 4
-            if (pad != 0) {
-                payload += "=".repeat(4 - pad)
-            }
+            if (pad != 0) payload += "=".repeat(4 - pad)
 
             val json = String(Base64.decode(payload, Base64.DEFAULT))
             Regex("\"link\":\"(.*?)\"").find(json)?.groupValues?.getOrNull(1)
@@ -484,9 +479,6 @@ object Embed69Extractor {
         }
     }
 
-    // =========================
-    // MÉTODOS NUEVOS (POW + AES)
-    // =========================
     private fun deriveAesKey(challenge: String, difficulty: Int, salt: String): ByteArray {
         val prefix = "0".repeat(difficulty)
         var nonce = 0L
@@ -534,9 +526,6 @@ object Embed69Extractor {
         }
     }
 
-    // =========================
-    // FIX HOSTS
-    // =========================
     private fun fixHosts(url: String): String {
         return url
             .replace("hglink.to", "streamwish.to")

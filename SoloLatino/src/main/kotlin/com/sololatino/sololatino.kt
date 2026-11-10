@@ -355,407 +355,91 @@ class SoloLatino : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        Log.d(TAG, "=== INICIANDO LOADLINKS ===")
-        Log.d(TAG, "URL: $data")
+        return try {
+            val doc = app.get(data, headers = mapOf(
+                "User-Agent" to USER_AGENT,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language" to "es-MX,es;q=0.9,en;q=0.8",
+                "Referer" to mainUrl
+            )).document
 
-        val doc = app.get(data).document
-        val csrf = doc.selectFirst("meta[name=csrf-token]")?.attr("content") ?: ""
+            val tokens = doc.select("button[data-player-token], [data-player-token]")
+                .mapNotNull { it.attr("data-player-token").takeIf { t -> t.isNotBlank() } }
+                .distinct()
 
-        val headers = mapOf(
-            "Content-Type" to "application/json",
-            "X-CSRF-TOKEN" to csrf,
-            "Accept" to "application/json",
-            "User-Agent" to USER_AGENT
-        )
+            if (tokens.isEmpty()) {
+                Log.w("SoloLatino", "No hay data-player-token en $data")
+                return false
+            }
 
-        val playerUrls = mutableListOf<Pair<String, String>>()
+            // Intentamos sacar XSRF-TOKEN de las cookies de la respuesta
+            val cookies = app.get(data).cookies
+            val xsrf = cookies["XSRF-TOKEN"]?.let {
+                // A veces viene URL-encoded
+                java.net.URLDecoder.decode(it, "UTF-8")
+            } ?: ""
 
-        // --- 1. Buscar botones con data-player-token ---
-        doc.select("button[data-player-token]").forEach { btn ->
-            val token = btn.attr("data-player-token")
-            val serverName = btn.text().trim()
+            var found = false
 
-            if (token.isNotBlank()) {
+            for (token in tokens) {
                 try {
-                    val response = app.post(
+                    val headers = mutableMapOf(
+                        "User-Agent" to USER_AGENT,
+                        "Accept" to "application/json",
+                        "Content-Type" to "application/json",
+                        "Origin" to mainUrl,
+                        "Referer" to data,
+                        "X-Requested-With" to "XMLHttpRequest"
+                    )
+                    if (xsrf.isNotBlank()) {
+                        headers["X-XSRF-TOKEN"] = xsrf
+                    }
+
+                    val res = app.post(
                         "$mainUrl/api/player-url",
                         headers = headers,
-                        data = mapOf("t" to token)
-                    ).parsedSafe<PlayerResponse>()
+                        json = mapOf("t" to token)
+                    )
 
-                    response?.let { resolved ->
-                        if (resolved.url.isNotBlank()) {
-                            val finalUrl = fixHostsLinks(resolved.url)
-                            if (finalUrl.isNotBlank()) {
-                                Log.d(TAG, "Servidor (token): $serverName -> $finalUrl")
-                                playerUrls.add(Pair(finalUrl, serverName))
-                            }
-                        }
+                    val body = res.text
+                    Log.d("SoloLatino", "API /player-url → ${body.take(400)}")
+
+                    // Formatos posibles de respuesta
+                    val playerUrl = Regex(""""url"\s*:\s*"([^"]+)"""")
+                        .find(body)?.groupValues?.get(1)
+                        ?.replace("\\/", "/")
+                        ?: Regex(""""player_url"\s*:\s*"([^"]+)"""")
+                            .find(body)?.groupValues?.get(1)
+                            ?.replace("\\/", "/")
+                        ?: Regex("""https?://(?:player\.pelisserieshoy\.com|embed69\.org)/[^\s"']+""")
+                            .find(body)?.value
+
+                    if (playerUrl.isNullOrBlank()) {
+                        Log.w("SoloLatino", "No se pudo extraer playerUrl del body")
+                        continue
                     }
+
+                    Log.d("SoloLatino", "Player URL: $playerUrl")
+
+                    // Llamamos al extractor actualizado
+                    Embed69Extractor.load(
+                        url = playerUrl,
+                        referer = data,
+                        subtitleCallback = subtitleCallback,
+                        callback = callback
+                    )
+                    found = true
+
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error con token para $serverName: ${e.message}")
-                }
-            }
-        }
-
-        // --- 2. Buscar botones con data-server-url ---
-        doc.select("button[data-server-url]").forEach { btn ->
-            val url = btn.attr("data-server-url")
-            val serverName = btn.text().trim()
-            if (url.isNotBlank()) {
-                val finalUrl = fixHostsLinks(fixUrl(url))
-                if (finalUrl.isNotBlank()) {
-                    Log.d(TAG, "Servidor (data-server-url): $serverName -> $finalUrl")
-                    playerUrls.add(Pair(finalUrl, serverName))
-                }
-            }
-        }
-
-        // --- 3. Buscar iframes ---
-        doc.select("iframe[src]").forEach { iframe ->
-            val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
-            if (src.isNotBlank()) {
-                val fixedUrl = fixHostsLinks(fixUrl(src))
-                if (fixedUrl.isNotBlank()) {
-                    Log.d(TAG, "Iframe: $fixedUrl")
-                    playerUrls.add(Pair(fixedUrl, "iframe"))
-                }
-            }
-        }
-
-        // --- 4. Buscar enlaces directos y scripts ---
-        val html = doc.html()
-
-        Regex("""https?://[^\s"'<>]+\.(m3u8|mp4)[^\s"'<>]*""")
-            .findAll(html)
-            .forEach { match ->
-                val url = match.value
-                if (url.isNotBlank()) {
-                    val finalUrl = fixHostsLinks(url)
-                    if (finalUrl.isNotBlank()) {
-                        Log.d(TAG, "Enlace directo: $finalUrl")
-                        playerUrls.add(Pair(finalUrl, "directo"))
-                    }
+                    Log.e("SoloLatino", "Error con token: ${e.message}")
                 }
             }
 
-        val jsPatterns = listOf(
-            Regex("""https://player\.pelisserieshoy\.com/f/[^"'\s]+"""),
-            Regex("""https://embed69\.org/f/[^"'\s]+"""),
-            Regex("""https://xupalace\.org/video/[^"'\s]+"""),
-            Regex("""https://dood\.la/[^"'\s]+"""),
-            Regex("""https://streamwish\.to/[^"'\s]+"""),
-            Regex("""https://vidhidepro\.com/[^"'\s]+"""),
-            Regex("""https://filemoon\.sx/[^"'\s]+"""),
-            Regex("""https://playhydrax\.com/[^"'\s]+""")
-        )
-
-        jsPatterns.forEach { pattern ->
-            pattern.findAll(html).forEach { match ->
-                val url = match.value
-                if (url.isNotBlank()) {
-                    val fixedUrl = fixHostsLinks(url)
-                    if (fixedUrl.isNotBlank()) {
-                        Log.d(TAG, "URL en JS: $fixedUrl")
-                        playerUrls.add(Pair(fixedUrl, "js_found"))
-                    }
-                }
-            }
+            found
+        } catch (e: Exception) {
+            Log.e("SoloLatino", "loadLinks fatal: ${e.message}")
+            false
         }
-
-        // --- 5. Fallback: iframe principal ---
-        if (playerUrls.isEmpty()) {
-            val iframe = doc.select("#player-frame iframe").firstOrNull()
-            if (iframe != null) {
-                val src = iframe.attr("src")
-                if (src.isNotBlank()) {
-                    val fixedUrl = fixHostsLinks(fixUrl(src))
-                    if (fixedUrl.isNotBlank()) {
-                        Log.d(TAG, "Usando iframe principal: $fixedUrl")
-                        playerUrls.add(Pair(fixedUrl, "main_iframe"))
-                    }
-                }
-            }
-        }
-
-        // --- 6. Procesar cada URL ---
-        var foundLinks = false
-        val uniqueUrls = playerUrls.distinctBy { it.first }
-
-        Log.d(TAG, "Total URLs únicas encontradas: ${uniqueUrls.size}")
-
-        for ((playerUrl, serverName) in uniqueUrls) {
-            Log.d(TAG, "Procesando: $playerUrl (Servidor: $serverName)")
-
-            try {
-                when {
-                    // Xupalace - CON IDIOMA
-                    playerUrl.contains("xupalace.org") || playerUrl.contains("xupalace.com") -> {
-                        Log.d(TAG, "Procesando Xupalace: $playerUrl")
-                        try {
-                            val xupalaceDoc = app.get(playerUrl, referer = data).document
-                            val xupalaceHtml = xupalaceDoc.html()
-
-                            Log.d(TAG, "Xupalace HTML length: ${xupalaceHtml.length}")
-
-                            val langMap = mapOf("0" to "LAT", "1" to "ESP", "2" to "SUB")
-                            val regex = Regex("""go_to_playerVast\s*\(\s*['"]([^'"]+)['"]\s*,\s*\d+,\s*\d+\)[^<]*<span>([^<]+)</span>[^<]*data-lang="([^"]+)"""", RegexOption.DOT_MATCHES_ALL)
-
-                            val matches = regex.findAll(xupalaceHtml).toList()
-
-                            if (matches.isNotEmpty()) {
-                                for (match in matches) {
-                                    val rawUrl = match.groupValues[1]
-                                    val serverNameXp = match.groupValues[2].trim()
-                                    val langCode = match.groupValues[3]
-                                    val language = langMap[langCode] ?: "LAT"
-
-                                    var finalUrl = rawUrl
-                                    if (rawUrl.matches(Regex("^[A-Za-z0-9+/=]+$"))) {
-                                        try {
-                                            val decoded = android.util.Base64.decode(rawUrl, android.util.Base64.DEFAULT)
-                                            val decodedString = String(decoded, Charsets.UTF_8)
-                                            if (decodedString.startsWith("http")) {
-                                                finalUrl = decodedString
-                                            } else if (decodedString.startsWith("{")) {
-                                                val linkMatch = Regex("\"link\"\\s*:\\s*\"([^\"]+)\"").find(decodedString)
-                                                finalUrl = linkMatch?.groupValues?.get(1) ?: finalUrl
-                                            }
-                                        } catch (_: Exception) {}
-                                    }
-
-                                    if (finalUrl.startsWith("http") && !finalUrl.contains("xupalace.org")) {
-                                        Log.d(TAG, "Xupalace -> $language [$serverNameXp]: $finalUrl")
-
-                                        val fixedUrl = fixHostsLinks(finalUrl)
-
-                                        when {
-                                            // StreamWish
-                                            fixedUrl.contains("streamwish") || fixedUrl.contains("hglink") ||
-                                                    fixedUrl.contains("swdyu") || fixedUrl.contains("wishembed") -> {
-                                                loadExtractorWithLanguage(language, fixedUrl, playerUrl, subtitleCallback, callback)
-                                            }
-                                            // VidHide / Minochinos
-                                            fixedUrl.contains("vidhide") || fixedUrl.contains("minochinos") ||
-                                                    fixedUrl.contains("mivalyo") || fixedUrl.contains("dhtpre") -> {
-                                                when {
-                                                    fixedUrl.contains("minochinos") -> {
-                                                        MinochinosExtractorV2().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    }
-                                                    else -> {
-                                                        loadExtractorWithLanguage(language, fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    }
-                                                }
-                                            }
-                                            // FileMoon
-                                            fixedUrl.contains("filemoon") || fixedUrl.contains("bysedikamoum") -> {
-                                                when {
-                                                    fixedUrl.contains("filemoon.to") -> FileMoon2().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    fixedUrl.contains("filemoon.in") -> FileMoonIn().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    fixedUrl.contains("filemoon.sx") -> FileMoonSx().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    fixedUrl.contains("bysedikamoum") -> Bysedikamoum().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                                    else -> loadExtractorWithLanguage(language, fixedUrl, playerUrl, subtitleCallback, callback)
-                                                }
-                                            }
-                                            // Dood
-                                            fixedUrl.contains("dood") || fixedUrl.contains("dood.la") || fixedUrl.contains("do7go") -> {
-                                                DoodExtractor().getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                            }
-                                            // PlayHydrax
-                                            fixedUrl.contains("playhydrax") || fixedUrl.contains("abyssplayer") || fixedUrl.contains("player-cdn.com") -> {
-                                                PlayHydrax().withLanguage(language).getUrl(fixedUrl, playerUrl, subtitleCallback, callback)
-                                            }
-                                            // Enlace directo
-                                            fixedUrl.contains(".m3u8") || fixedUrl.contains(".mp4") -> {
-                                                callback.invoke(
-                                                    newExtractorLink(
-                                                        source = "SoloLatino",
-                                                        name = "$language[$serverNameXp]",
-                                                        url = fixedUrl,
-                                                        type = if (fixedUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                                                    ) {
-                                                        this.referer = playerUrl
-                                                    }
-                                                )
-                                            }
-                                            // Default
-                                            else -> {
-                                                loadExtractorWithLanguage(language, fixedUrl, playerUrl, subtitleCallback, callback)
-                                            }
-                                        }
-                                    }
-                                }
-                                foundLinks = true
-                            } else {
-                                // Fallback sin idioma
-                                val regexFallback = Regex("""go_to_playerVast\s*\(\s*['"]([^'"]+)['"]""")
-                                val urls = regexFallback.findAll(xupalaceHtml)
-                                    .map { it.groupValues[1] }
-                                    .filter { it.isNotBlank() && !it.contains("xupalace.org") }
-                                    .toList()
-
-                                if (urls.isNotEmpty()) {
-                                    for (rawUrl in urls) {
-                                        var finalUrl = rawUrl
-                                        if (rawUrl.matches(Regex("^[A-Za-z0-9+/=]+$"))) {
-                                            try {
-                                                val decoded = android.util.Base64.decode(rawUrl, android.util.Base64.DEFAULT)
-                                                val decodedString = String(decoded, Charsets.UTF_8)
-                                                if (decodedString.startsWith("http")) {
-                                                    finalUrl = decodedString
-                                                } else if (decodedString.startsWith("{")) {
-                                                    val linkMatch = Regex("\"link\"\\s*:\\s*\"([^\"]+)\"").find(decodedString)
-                                                    finalUrl = linkMatch?.groupValues?.get(1) ?: finalUrl
-                                                }
-                                            } catch (_: Exception) {}
-                                        }
-
-                                        if (finalUrl.startsWith("http") && !finalUrl.contains("xupalace.org")) {
-                                            loadExtractorWithLanguage("LAT", fixHostsLinks(finalUrl), playerUrl, subtitleCallback, callback)
-                                        }
-                                    }
-                                    foundLinks = true
-                                } else {
-                                    loadExtractor(playerUrl, data, subtitleCallback, callback)
-                                    foundLinks = true
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Error en Xupalace: ${e.message}")
-                            loadExtractor(playerUrl, data, subtitleCallback, callback)
-                            foundLinks = true
-                        }
-                    }
-                    // Embed69
-                    playerUrl.contains("embed69.org") || playerUrl.contains("embed69.com") -> {
-                        Log.d(TAG, "Usando Embed69Extractor")
-                        Embed69Extractor.load(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // PlayerPelisSeriesHoy
-                    playerUrl.contains("player.pelisserieshoy.com") || playerUrl.contains("pelisserieshoy.com") -> {
-                        Log.d(TAG, "Usando PlayerPelisSeriesHoyExtractor")
-                        PlayerPelisSeriesHoyExtractor.load(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // PlayHydrax
-                    playerUrl.contains("playhydrax") || playerUrl.contains("abyssplayer") -> {
-                        Log.d(TAG, "Usando PlayHydrax")
-                        val lang = when {
-                            playerUrl.contains("/lat/") || playerUrl.contains("latino") -> "LAT"
-                            playerUrl.contains("/esp/") || playerUrl.contains("espanol") -> "ESP"
-                            playerUrl.contains("/sub/") || playerUrl.contains("subtitulado") -> "SUB"
-                            else -> "LAT"
-                        }
-                        PlayHydrax().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // Dood
-                    playerUrl.contains("dood") || playerUrl.contains("dood.la") || playerUrl.contains("do7go") -> {
-                        Log.d(TAG, "Usando DoodExtractor")
-                        DoodExtractor().getUrl(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // F75s
-                    playerUrl.contains("f75s") || playerUrl.contains("f75s.com") -> {
-                        Log.d(TAG, "Usando F75s")
-                        val lang = when {
-                            playerUrl.contains("/lat/") || playerUrl.contains("latino") -> "LAT"
-                            playerUrl.contains("/esp/") || playerUrl.contains("espanol") -> "ESP"
-                            playerUrl.contains("/sub/") || playerUrl.contains("subtitulado") -> "SUB"
-                            else -> "LAT"
-                        }
-                        F75s().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // Minochinos
-                    playerUrl.contains("minochinos") -> {
-                        Log.d(TAG, "Usando MinochinosExtractorV2")
-                        MinochinosExtractorV2().getUrl(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // StreamWish
-                    playerUrl.contains("streamwish") || playerUrl.contains("wish") ||
-                            playerUrl.contains("hglink") || playerUrl.contains("swdyu") ||
-                            playerUrl.contains("cybervynx") || playerUrl.contains("dumbalag") -> {
-                        Log.d(TAG, "Cargando StreamWish: $playerUrl")
-                        loadExtractor(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // VidHide
-                    playerUrl.contains("vidhide") || playerUrl.contains("mivalyo") ||
-                            playerUrl.contains("dinisglows") || playerUrl.contains("dhtpre") -> {
-                        Log.d(TAG, "Cargando VidHide: $playerUrl")
-                        loadExtractor(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // Filemoon
-                    playerUrl.contains("filemoon") || playerUrl.contains("bysedikamoum") -> {
-                        Log.d(TAG, "Usando FilemoonV2")
-                        val lang = when {
-                            playerUrl.contains("/lat/") || playerUrl.contains("latino") -> "LAT"
-                            playerUrl.contains("/esp/") || playerUrl.contains("espanol") -> "ESP"
-                            playerUrl.contains("/sub/") || playerUrl.contains("subtitulado") -> "SUB"
-                            else -> "LAT"
-                        }
-                        when {
-                            playerUrl.contains("filemoon.to") -> FileMoon2().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                            playerUrl.contains("filemoon.in") -> FileMoonIn().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                            playerUrl.contains("filemoon.sx") -> FileMoonSx().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                            playerUrl.contains("bysedikamoum") -> Bysedikamoum().withLanguage(lang).getUrl(playerUrl, data, subtitleCallback, callback)
-                            else -> loadExtractor(playerUrl, data, subtitleCallback, callback)
-                        }
-                        foundLinks = true
-                    }
-                    // VOE
-                    playerUrl.contains("voe") -> {
-                        Log.d(TAG, "Cargando VOE: $playerUrl")
-                        loadExtractor(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                    // Enlace directo M3U8/MP4
-                    playerUrl.contains(".m3u8") || playerUrl.contains(".mp4") -> {
-                        Log.d(TAG, "Enlace directo: $playerUrl")
-                        callback.invoke(
-                            newExtractorLink(
-                                source = "SoloLatino",
-                                name = if (serverName.isNotBlank() &&
-                                    serverName != "directo" &&
-                                    serverName != "iframe" &&
-                                    serverName != "js_found" &&
-                                    serverName != "main_iframe")
-                                    serverName else "Directo",
-                                url = playerUrl,
-                                type = if (playerUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = data
-                            }
-                        )
-                        foundLinks = true
-                    }
-                    // Fallback genérico
-                    else -> {
-                        Log.d(TAG, "Fallback genérico para: $playerUrl")
-                        loadExtractor(playerUrl, data, subtitleCallback, callback)
-                        foundLinks = true
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error procesando $playerUrl: ${e.message}")
-            }
-        }
-
-        // --- 7. Fallback final ---
-        if (!foundLinks) {
-            Log.d(TAG, "No se encontraron enlaces, fallback final con: $data")
-            loadExtractor(data, data, subtitleCallback, callback)
-        }
-
-        Log.d(TAG, "Esperando 3 segundos para que los extractores terminen...")
-        delay(3000)
-        Log.d(TAG, "Continuando...")
-
-        return true
     }
 
     // ====================== FUNCIÓN AUXILIAR ======================
