@@ -32,7 +32,6 @@ object Embed69Extractor {
             Log.d("Embed69Extractor", "Cargando: $url")
 
             val fixedUrl = fixHosts(url)
-            // Ahora el base se saca de la URL real (puede ser player.pelisserieshoy.com o embed69.org)
             val basePlayer = deriveBasePlayer(fixedUrl)
 
             val html = app.get(
@@ -101,7 +100,16 @@ object Embed69Extractor {
                                 Log.d("Embed69Extractor", "Procesando servidor: $serverName (ID: $id)")
 
                                 val srvLower = serverName.lowercase()
-                                if (srvLower.contains("1fichier") ||
+
+                                // Filtrar trailers / clips / basura
+                                if (srvLower.contains("trailer") ||
+                                    srvLower.contains("tráiler") ||
+                                    srvLower.contains("teaser") ||
+                                    srvLower.contains("preview") ||
+                                    srvLower.contains("clip") ||
+                                    srvLower.contains("promo") ||
+                                    srvLower.contains("advance") ||
+                                    srvLower.contains("1fichier") ||
                                     srvLower.contains("plustream") ||
                                     srvLower.contains("embedsito") ||
                                     srvLower.contains("disable") ||
@@ -110,6 +118,7 @@ object Embed69Extractor {
                                     srvLower == "download" ||
                                     srvLower == "up2box"
                                 ) {
+                                    Log.d("Embed69Extractor", "Saltando servidor basura/trailer: $serverName")
                                     continue
                                 }
 
@@ -237,7 +246,19 @@ object Embed69Extractor {
                             val servername = e.optString("servername", "").lowercase()
                             val linkEnc = e.optString("link", null) ?: continue
 
-                            if (servername.equals("download", ignoreCase = true)) continue
+                            // Filtrar trailers / clips / download
+                            if (servername.contains("trailer") ||
+                                servername.contains("tráiler") ||
+                                servername.contains("teaser") ||
+                                servername.contains("preview") ||
+                                servername.contains("clip") ||
+                                servername.contains("promo") ||
+                                servername.contains("advance") ||
+                                servername.equals("download", ignoreCase = true)
+                            ) {
+                                Log.d("Embed69Extractor", "Saltando embed trailer/basura: $servername")
+                                continue
+                            }
 
                             val link = when {
                                 linkEnc.split(".").size == 3 -> decodeBase64Link(linkEnc)
@@ -393,6 +414,18 @@ object Embed69Extractor {
                                     val enc = embed["link"] as? String ?: return@forEach
                                     val realUrl = decodeOldJwt(enc) ?: return@forEach
                                     val fixedLink = fixHostsLinks(realUrl)
+
+                                    // Evitar trailers también aquí
+                                    val serverHint = (embed["servername"] as? String)?.lowercase().orEmpty()
+                                    if (serverHint.contains("trailer") ||
+                                        serverHint.contains("tráiler") ||
+                                        serverHint.contains("teaser") ||
+                                        serverHint.contains("preview") ||
+                                        serverHint.contains("clip") ||
+                                        serverHint.contains("promo")
+                                    ) {
+                                        return@forEach
+                                    }
 
                                     try {
                                         when {
