@@ -3,7 +3,9 @@ package com.sololatino
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -36,9 +38,69 @@ class SoloLatino : MainAPI() {
         "https://raw.githubusercontent.com/mobilelegendsbkrjd-oss/lat_cs_bkrjd/main/sagas.json"
     private var sagasCache: List<SagaItem>? = null
 
-    // ====================== PARSE CARDS ======================
+    // ====================== PARSER JSON-LD (NUEVO) ======================
+    private fun parseJsonLdCards(doc: org.jsoup.nodes.Document): List<SearchResponse> {
+        val results = mutableListOf<SearchResponse>()
+        doc.select("script[type=application/ld+json]").forEach { script ->
+            val json = script.data()
+            if (!json.contains("\"ItemList\"")) return@forEach
+            try {
+                val root = JSONObject(json)
+                val graph = root.optJSONArray("@graph") ?: return@forEach
+                for (i in 0 until graph.length()) {
+                    val node = graph.getJSONObject(i)
+                    if (node.optString("@type") != "ItemList") continue
+                    val items = node.optJSONArray("itemListElement") ?: continue
+                    Log.d(TAG, "JSON-LD ItemList con ${items.length()} items")
+
+                    for (j in 0 until items.length()) {
+                        val item = items.getJSONObject(j)
+                        val url = item.optString("url")
+                        val title = item.optString("name")
+                        var image = item.optString("image")
+                        if (url.isBlank() || title.isBlank()) continue
+
+                        // Asegurar que la imagen sea URL absoluta
+                        if (image.startsWith("/")) image = mainUrl + image
+                        val finalPoster = image.ifBlank { null }
+
+                        val isMovie = url.contains("/pelicula/")
+                        val isAnime = url.contains("/anime/") || url.contains("/animes/")
+
+                        when {
+                            isAnime -> results.add(newAnimeSearchResponse(title, url, TvType.Anime) {
+                                this.posterUrl = finalPoster
+                            })
+                            isMovie -> results.add(newMovieSearchResponse(title, url, TvType.Movie) {
+                                this.posterUrl = finalPoster
+                            })
+                            else -> results.add(newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                                this.posterUrl = finalPoster
+                            })
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error parseando JSON-LD: ${e.message}")
+            }
+        }
+        return results
+    }
+
+    // ====================== PARSE CARDS (FALLBACK) ======================
     private fun parseCards(element: org.jsoup.nodes.Element): List<SearchResponse> {
-        return element.select(".card, article.card").mapNotNull { card ->
+        val doc: org.jsoup.nodes.Document = when (element) {
+            is org.jsoup.nodes.Document -> element
+            else -> element.ownerDocument() ?: org.jsoup.Jsoup.parse("")
+        }
+
+        val fromJsonLd = parseJsonLdCards(doc)
+        if (fromJsonLd.isNotEmpty()) {
+            Log.d(TAG, "parseCards: ${fromJsonLd.size} desde JSON-LD")
+        }
+
+        val cards = element.select(".card, article.card")
+        val fromCards = cards.mapNotNull { card ->
             val linkElement = card.selectFirst("a") ?: return@mapNotNull null
             val href = linkElement.attr("href")
             val absoluteUrl = fixUrl(href)
@@ -52,6 +114,7 @@ class SoloLatino : MainAPI() {
                 if (poster.isNullOrBlank()) poster = img.attr("data-lazy-src")
                 if (poster.isNullOrBlank()) poster = img.attr("src")
                 poster = poster?.replace(Regex("-\\d+x\\d+"), "")
+                if (poster?.startsWith("/") == true) poster = mainUrl + poster
             }
 
             val isMovie = absoluteUrl.contains("/pelicula/")
@@ -69,6 +132,13 @@ class SoloLatino : MainAPI() {
                 }
             }
         }
+
+        if (fromCards.isNotEmpty()) {
+            Log.d(TAG, "parseCards: ${fromCards.size} desde .card (fallback)")
+        }
+
+        val finalList = (fromJsonLd + fromCards).filter { it.name.isNotBlank() && it.url.isNotBlank() }.distinctBy { it.url }
+        return finalList
     }
 
     // ====================== RECOMMENDATIONS ======================
@@ -123,7 +193,8 @@ class SoloLatino : MainAPI() {
 
             sagasCache = out
             out
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cargando sagas: ${e.message}")
             emptyList()
         }
     }
@@ -151,10 +222,13 @@ class SoloLatino : MainAPI() {
         )
 
         return try {
-            val doc = app.get(url, headers = headers).document
-            HomePageList(title, parseCards(doc).distinctBy { it.url })
+            val response = app.get(url, headers = headers)
+            val doc = response.document
+            val parsed = parseCards(doc)
+            Log.d(TAG, "getCategory [$title] → ${parsed.size} items desde $url")
+            HomePageList(title, parsed.distinctBy { it.url })
         } catch (e: Exception) {
-            Log.e(name, "$title -> ${e.message}")
+            Log.e(TAG, "$title -> ${e.message}")
             HomePageList(title, emptyList())
         }
     }
@@ -255,7 +329,8 @@ class SoloLatino : MainAPI() {
                 }
             )
 
-            val lists = tasks.awaitAll().filterNotNull()
+            val lists = tasks.awaitAll().filterNotNull().filter { it.list.isNotEmpty() }
+            Log.d(TAG, "getMainPage: ${lists.size} categorías con contenido")
             newHomePageResponse(lists)
         }
 
@@ -270,8 +345,12 @@ class SoloLatino : MainAPI() {
             )
         } catch (_: Exception) {}
 
-        val doc = app.get(fixUrl("/buscar?q=$query")).document
-        results.addAll(parseCards(doc))
+        try {
+            val doc = app.get(fixUrl("/buscar?q=$query")).document
+            results.addAll(parseCards(doc))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error en search: ${e.message}")
+        }
         return results.distinctBy { it.url }
     }
 
@@ -354,7 +433,7 @@ class SoloLatino : MainAPI() {
             val hasAnimeTag = doc.select(".tags a")
                 .any { it.text().contains("anime", ignoreCase = true) }
             isAnime = hasAnimeBadge || hasAnimeText || hasAnimeTag
-            if (isAnime) Log.d(name, "✅ Detectado anime por badge/tag: $title")
+            if (isAnime) Log.d(TAG, "✅ Detectado anime por badge/tag: $title")
         }
 
         val episodes = mutableListOf<Episode>()
@@ -401,6 +480,8 @@ class SoloLatino : MainAPI() {
             )
         }
 
+        Log.d(TAG, "load($url) → title='$title' isAnime=$isAnime isSeries=$isSeries episodes=${episodes.size}")
+
         if (isAnime) {
             if (episodes.size <= 1 && !isSeries) {
                 val movieUrl = episodes.firstOrNull()?.data ?: url
@@ -442,6 +523,16 @@ class SoloLatino : MainAPI() {
         }
     }
 
+    // ====================== GENERADOR DEL ESCUDO X-SL-RENDER ======================
+    private fun generateSlRender(token: String, timeOffsetMs: Long = 0): String {
+        val minute = (System.currentTimeMillis() + timeOffsetMs) / 60000
+        val input = "$token:$minute:sololatino_render_shield_2026"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest(input.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return hash.substring(0, 16)
+    }
+
     // ====================== LOAD LINKS ======================
     override suspend fun loadLinks(
         data: String,
@@ -449,64 +540,46 @@ class SoloLatino : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        return try {
+        Log.d(TAG, "========== loadLinks INICIO ==========")
+        Log.d(TAG, "URL solicitada: $data")
+
+        try {
+            // 1. Obtener la página y los tokens
             val response = app.get(
                 data,
                 headers = mapOf(
                     "User-Agent" to USER_AGENT,
                     "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language" to "es-MX,es;q=0.9,en;q=0.8",
                     "Referer" to mainUrl
                 )
             )
             val doc = response.document
-
-            val xsrf = response.cookies["XSRF-TOKEN"]?.let {
-                java.net.URLDecoder.decode(it, "UTF-8")
-            } ?: ""
-
-            // Tokens + filtro de trailers
+            val xsrf = response.cookies["XSRF-TOKEN"]?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: ""
             val tokens = doc.select("button[data-player-token], [data-player-token]")
                 .mapNotNull { btn ->
-                    val label = (
-                            btn.text() + " " +
-                                    btn.attr("title") + " " +
-                                    btn.attr("aria-label") + " " +
-                                    btn.attr("data-server") + " " +
-                                    btn.className()
-                            ).lowercase()
+                    val label = (btn.text() + " " + btn.attr("class")).lowercase()
+                    if (label.contains("trailer") || label.contains("preview")) null
+                    else btn.attr("data-player-token").takeIf { it.isNotBlank() }
+                }.distinct()
 
-                    if (label.contains("trailer") ||
-                        label.contains("tráiler") ||
-                        label.contains("teaser") ||
-                        label.contains("preview") ||
-                        label.contains("clip") ||
-                        label.contains("promo")
-                    ) {
-                        Log.d(TAG, "Saltando botón trailer: ${btn.text()}")
-                        return@mapNotNull null
-                    }
+            Log.d(TAG, "Tokens encontrados: ${tokens.size}")
+            if (tokens.isEmpty()) return false
 
-                    btn.attr("data-player-token").takeIf { it.isNotBlank() }
-                }
-                .distinct()
-
-            if (tokens.isEmpty()) {
-                Log.w(TAG, "No hay data-player-token en $data")
-                return false
-            }
-
-            var found = false
-
+            // 2. Procesar cada token
             for (token in tokens) {
                 try {
+                    // Calculamos el hash X-SL-Render
+                    val slRender = generateSlRender(token)
+                    Log.d(TAG, "Header X-SL-Render generado: $slRender")
+
                     val headers = mutableMapOf(
                         "User-Agent" to USER_AGENT,
                         "Accept" to "application/json",
                         "Content-Type" to "application/json",
                         "Origin" to mainUrl,
                         "Referer" to data,
-                        "X-Requested-With" to "XMLHttpRequest"
+                        "X-Requested-With" to "XMLHttpRequest",
+                        "X-SL-Render" to slRender // <--- AQUI INYECTAMOS EL ESCUDO
                     )
                     if (xsrf.isNotBlank()) {
                         headers["X-XSRF-TOKEN"] = xsrf
@@ -519,41 +592,37 @@ class SoloLatino : MainAPI() {
                     )
 
                     val body = res.text
-                    Log.d(TAG, "API /player-url → ${body.take(400)}")
+                    Log.d(TAG, "API /player-url status=${res.code}")
+                    Log.d(TAG, "API /player-url body: ${body.take(400)}")
 
-                    val playerUrl = Regex(""""url"\s*:\s*"([^"]+)"""")
-                        .find(body)?.groupValues?.get(1)
-                        ?.replace("\\/", "/")
-                        ?: Regex(""""player_url"\s*:\s*"([^"]+)"""")
+                    if (res.code == 200) {
+                        val playerUrl = Regex(""""url"\s*:\s*"([^"]+)"""")
                             .find(body)?.groupValues?.get(1)
                             ?.replace("\\/", "/")
-                        ?: Regex("""https?://(?:player\.pelisserieshoy\.com|embed69\.org)/[^\s"']+""")
-                            .find(body)?.value
+                            ?: Regex(""""player_url"\s*:\s*"([^"]+)"""")
+                                .find(body)?.groupValues?.get(1)
+                                ?.replace("\\/", "/")
+                            ?: Regex("""https?://(?:player\.pelisserieshoy\.com|embed69\.org|morencius\.com)/[^\s"']+""")
+                                .find(body)?.value
 
-                    if (playerUrl.isNullOrBlank()) {
-                        Log.w(TAG, "No se pudo extraer playerUrl del body")
-                        continue
+                        if (!playerUrl.isNullOrBlank()) {
+                            Log.d(TAG, "✅ URL del reproductor encontrada: $playerUrl")
+                            // Enviamos la URL al extractor final
+                            Embed69Extractor.load(playerUrl, data, subtitleCallback, callback)
+                            return true
+                        }
+                    } else {
+                        Log.w(TAG, "❌ Falló el token, código HTTP: ${res.code}")
                     }
-
-                    Log.d(TAG, "Player URL: $playerUrl")
-
-                    Embed69Extractor.load(
-                        url = playerUrl,
-                        referer = data,
-                        subtitleCallback = subtitleCallback,
-                        callback = callback
-                    )
-                    found = true
-
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error con token: ${e.message}")
+                    Log.e(TAG, "Error procesando token: ${e.message}")
                 }
             }
-
-            found
         } catch (e: Exception) {
-            Log.e(TAG, "loadLinks fatal: ${e.message}")
-            false
+            Log.e(TAG, "Error general en loadLinks: ${e.message}", e)
         }
+
+        Log.d(TAG, "========== loadLinks FIN: No se encontraron enlaces ==========")
+        return false
     }
 }
