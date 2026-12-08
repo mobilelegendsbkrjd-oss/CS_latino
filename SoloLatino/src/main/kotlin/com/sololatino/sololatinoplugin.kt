@@ -1,22 +1,19 @@
 package com.sololatino
 
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import android.content.Context
 
 @CloudstreamPlugin
 class SoloLatinoPlugin : Plugin() {
     override fun load(context: Context) {
+        SoloLatinoWeb.attach(context)
+        // <-- ESTA LÍNEA ES OBLIGATORIA
         registerMainAPI(SoloLatino())
 
-        registerExtractorAPI(DoodExtractor())
-        registerExtractorAPI(F75s())
-        registerExtractorAPI(PlayHydrax())
-
-        // VidHidePro
+        registerExtractorAPI(MinochinosExtractorV2())
         registerExtractorAPI(DhtpreCom())
         registerExtractorAPI(DingtezuniCom())
-        registerExtractorAPI(MinochinosExtractorV2())
         registerExtractorAPI(Ryderjet())
         registerExtractorAPI(VidHideHub())
         registerExtractorAPI(VidHidePro1())
@@ -27,11 +24,26 @@ class SoloLatinoPlugin : Plugin() {
         registerExtractorAPI(VidHidePro6())
         registerExtractorAPI(Smoothpre())
         registerExtractorAPI(Peytonepre())
-
-        // Filemoon
         registerExtractorAPI(FileMoon2())
         registerExtractorAPI(FileMoonIn())
         registerExtractorAPI(FileMoonSx())
         registerExtractorAPI(Bysedikamoum())
+        registerExtractorAPI(DoodExtractor())
+        registerExtractorAPI(F75s())
+        registerExtractorAPI(PlayHydrax())
+        registerExtractorAPI(HglinkToCineMM())
+        registerExtractorAPI(Dhcplay())
+        registerExtractorAPI(CineMMExtractor())
+        registerExtractorAPI(HgplayCDN())
+        registerExtractorAPI(Habetar())
+        registerExtractorAPI(Yuguaab())
+        registerExtractorAPI(Guxhag())
+        registerExtractorAPI(Auvexiug())
+        registerExtractorAPI(Xenolyzb())
+        registerExtractorAPI(Haxloppd())
+        registerExtractorAPI(Cavanhabg())
+        registerExtractorAPI(DumbalagCineMM())
+        registerExtractorAPI(Uasopt())
+        registerExtractorAPI(VoeExtractor())
     }
 }
